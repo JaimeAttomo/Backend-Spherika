@@ -1,5 +1,6 @@
 const express = require("express");
 const cors = require("cors");
+const crypto = require("crypto");
 const axios = require("axios"); // 👈 AÑADIDO
 const xml2js = require("xml2js");
 const { Parser, processors } = xml2js;
@@ -12,6 +13,9 @@ const {
   updateCustomerMetafieldBoolean,
   createBirthdayMetafieldForCustomer,
 } = require("./scripts/updateCustomer");
+const {
+  setResponsabilidadAutonomoMetafield,
+} = require("./scripts/autonomoMetafield");
 
 // Importa la lógica para actualizar la etiqueta B2B
 const { updateCustomerTag } = require("./scripts/updateB2BTag");
@@ -19,6 +23,7 @@ const { sendMail } = require("./scripts/sendMail");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+app.set("trust proxy", true); // Necesario en Railway/Proxies para obtener req.ip real
 
 // --- MIDDLEWARE ---
 app.use(
@@ -26,12 +31,59 @@ app.use(
     origin: "https://caviarspherika.com", // Reemplaza esto con tu dominio confiable
   }),
 );
+
+// El webhook de Shopify necesita el body RAW para verificar la firma HMAC.
+// Por eso lo montamos antes de express.json() y guardamos el buffer crudo.
+app.use(
+  "/webhooks/shopify",
+  express.raw({ type: "application/json", limit: "2mb" }),
+);
+
 app.use(express.json()); // Para parsear application/json
 app.use(express.urlencoded({ extended: true })); // Para parsear application/x-www-form-urlencoded
 app.use((req, res, next) => {
   console.log(`Petición recibida: ${req.method} ${req.url}`);
   next();
 });
+// ------------------
+
+// --- STORE TEMPORAL DE ACEPTACIONES "AUTÓNOMO" ---
+// Guardamos por email la IP y la fecha en la que el usuario aceptó la
+// responsabilidad de autónomo en el formulario de registro. El webhook
+// customers/create de Shopify lo consume cuando se crea el cliente.
+const AUTONOMO_PENDING_TTL_MS = 30 * 60 * 1000; // 30 minutos
+const autonomoPendingByEmail = new Map();
+
+const setAutonomoPending = (email, data) => {
+  if (!email) return;
+  autonomoPendingByEmail.set(email.toLowerCase(), {
+    ...data,
+    storedAt: Date.now(),
+  });
+};
+
+const takeAutonomoPending = (email) => {
+  if (!email) return null;
+  const key = email.toLowerCase();
+  const entry = autonomoPendingByEmail.get(key);
+  if (!entry) return null;
+  autonomoPendingByEmail.delete(key);
+  if (Date.now() - entry.storedAt > AUTONOMO_PENDING_TTL_MS) return null;
+  return entry;
+};
+
+// Limpieza periódica para evitar fugas de memoria
+setInterval(
+  () => {
+    const now = Date.now();
+    for (const [email, entry] of autonomoPendingByEmail.entries()) {
+      if (now - entry.storedAt > AUTONOMO_PENDING_TTL_MS) {
+        autonomoPendingByEmail.delete(email);
+      }
+    }
+  },
+  5 * 60 * 1000,
+);
 // ------------------
 
 // --- RUTAS DE CLIENTES Y METAFIELES ---
@@ -283,6 +335,137 @@ app.post("/mail/sendMail", async (req, res) => {
       success: false,
       error: "Error al enviar el correo.",
     });
+  }
+});
+
+// --- TRACKING ACEPTACIÓN AUTÓNOMO ---
+// El frontend llama a este endpoint justo antes de enviar el formulario de
+// registro a Shopify cuando el checkbox "Autonomo" está marcado. Guardamos
+// la IP del request y la fecha/hora del servidor, indexadas por email.
+app.post("/api/register/autonomo-pending", (req, res) => {
+  try {
+    const { email, acceptedAt } = req.body || {};
+
+    if (!email || typeof email !== "string") {
+      return res
+        .status(400)
+        .json({ success: false, error: "email requerido en el body." });
+    }
+
+    const ip =
+      (req.headers["x-forwarded-for"] || "").split(",")[0].trim() ||
+      req.ip ||
+      req.connection?.remoteAddress ||
+      "";
+
+    const serverAcceptedAt = new Date().toISOString();
+
+    setAutonomoPending(email, {
+      ip,
+      acceptedAt: serverAcceptedAt,
+      clientAcceptedAt:
+        typeof acceptedAt === "string" ? acceptedAt : null,
+      userAgent: req.headers["user-agent"] || null,
+    });
+
+    console.log(
+      `[Autonomo] Aceptación registrada para ${email} desde IP ${ip}`,
+    );
+
+    return res.json({ success: true });
+  } catch (error) {
+    console.error("[Autonomo] Error guardando pending:", error.message);
+    return res
+      .status(500)
+      .json({ success: false, error: "Error guardando aceptación." });
+  }
+});
+
+// --- WEBHOOK SHOPIFY customers/create ---
+// Shopify llama a este endpoint cuando se crea un cliente. Si en la nota
+// del cliente aparece "Autonomo", buscamos la aceptación pendiente por
+// email y escribimos el metafield custom.responsabilidad_autonomo (JSON).
+const SHOPIFY_WEBHOOK_SECRET = process.env.SHOPIFY_WEBHOOK_SECRET;
+
+const verifyShopifyHmac = (rawBody, hmacHeader) => {
+  if (!SHOPIFY_WEBHOOK_SECRET || !hmacHeader || !rawBody) return false;
+  const digest = crypto
+    .createHmac("sha256", SHOPIFY_WEBHOOK_SECRET)
+    .update(rawBody)
+    .digest("base64");
+  try {
+    return crypto.timingSafeEqual(
+      Buffer.from(digest, "utf8"),
+      Buffer.from(hmacHeader, "utf8"),
+    );
+  } catch (_) {
+    return false;
+  }
+};
+
+app.post("/webhooks/shopify/customers-create", async (req, res) => {
+  // req.body es un Buffer porque montamos express.raw en /webhooks/shopify
+  const rawBody = req.body;
+  const hmacHeader = req.headers["x-shopify-hmac-sha256"];
+
+  if (!SHOPIFY_WEBHOOK_SECRET) {
+    console.error(
+      "[Webhook] SHOPIFY_WEBHOOK_SECRET no configurado. Rechazando webhook.",
+    );
+    return res.status(401).send("Webhook secret not configured.");
+  }
+
+  if (!verifyShopifyHmac(rawBody, hmacHeader)) {
+    console.warn("[Webhook] HMAC inválido. Webhook rechazado.");
+    return res.status(401).send("Invalid HMAC.");
+  }
+
+  // Respondemos 200 cuanto antes y procesamos en background. Shopify
+  // reintentará si tardamos demasiado o respondemos error.
+  res.status(200).send("ok");
+
+  try {
+    const customer = JSON.parse(rawBody.toString("utf8"));
+    const customerId = customer.id;
+    const email = customer.email;
+    const note = customer.note || "";
+
+    console.log(
+      `[Webhook] customers/create id=${customerId} email=${email}`,
+    );
+
+    if (!/autonomo/i.test(note)) {
+      console.log(
+        `[Webhook] Cliente ${customerId} no es autónomo. No se escribe metafield.`,
+      );
+      return;
+    }
+
+    const pending = takeAutonomoPending(email);
+
+    const payload = {
+      aceptado: true,
+      ip: pending?.ip || null,
+      fecha: pending?.acceptedAt || new Date().toISOString(),
+      cliente_acepto_en: pending?.clientAcceptedAt || null,
+      user_agent: pending?.userAgent || null,
+      origen: pending ? "form_submit" : "webhook_fallback",
+    };
+
+    const metafield = await setResponsabilidadAutonomoMetafield(
+      customerId,
+      payload,
+    );
+
+    console.log(
+      `[Webhook] Metafield custom.responsabilidad_autonomo escrito para ${customerId}:`,
+      metafield?.id,
+    );
+  } catch (error) {
+    console.error(
+      "[Webhook] Error procesando customers/create:",
+      error?.response?.data || error.message,
+    );
   }
 });
 
