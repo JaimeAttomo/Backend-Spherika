@@ -61,4 +61,5 @@ const setResponsabilidadAutonomoMetafield = async (customerId, payload) => {
 
 module.exports = {
   setResponsabilidadAutonomoMetafield,
+  getResponsabilidadAutonomoMetafieldId,
 };

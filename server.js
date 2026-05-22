@@ -15,7 +15,9 @@ const {
 } = require("./scripts/updateCustomer");
 const {
   setResponsabilidadAutonomoMetafield,
+  getResponsabilidadAutonomoMetafieldId,
 } = require("./scripts/autonomoMetafield");
+const { createB2BCustomer } = require("./scripts/createB2BCustomer");
 
 // Importa la lógica para actualizar la etiqueta B2B
 const { updateCustomerTag } = require("./scripts/updateB2BTag");
@@ -351,7 +353,127 @@ app.post("/mail/sendMail", async (req, res) => {
   }
 });
 
-// --- TRACKING ACEPTACIÓN AUTÓNOMO ---
+// --- REGISTRO B2B (autónomos y empresas) ATÓMICO ---
+// El frontend manda aquí TODOS los datos del registro. Aquí se crea el
+// cliente vía Admin API en una sola llamada, con tags ("B2B" siempre,
+// "Autonomo" si aplica), nota, y metafield custom.responsabilidad_autonomo
+// con la IP/fecha que vemos en el servidor. Sin webhooks, sin race conditions.
+app.post("/api/register/b2b", async (req, res) => {
+  try {
+    const {
+      email,
+      password,
+      firstName,
+      lastName,
+      company,
+      cif,
+      isAutonomo,
+      acceptsMarketing,
+      acceptedAt,
+    } = req.body || {};
+
+    console.log("[Register B2B] Body:", {
+      email,
+      firstName,
+      lastName,
+      company,
+      cif,
+      isAutonomo,
+      acceptsMarketing,
+      password: password ? "***" : null,
+    });
+
+    if (!email || typeof email !== "string") {
+      return res
+        .status(400)
+        .json({ success: false, error: "email requerido." });
+    }
+    if (!password || typeof password !== "string" || password.length < 5) {
+      return res
+        .status(400)
+        .json({ success: false, error: "password requerido (mín. 5 caracteres)." });
+    }
+
+    const ip =
+      (req.headers["x-forwarded-for"] || "").split(",")[0].trim() ||
+      req.ip ||
+      req.connection?.remoteAddress ||
+      "";
+    const userAgent = req.headers["user-agent"] || null;
+    const serverAcceptedAt = new Date().toISOString();
+
+    const tags = ["B2B"];
+    if (isAutonomo) tags.push("Autonomo");
+
+    const noteLines = [];
+    if (company) noteLines.push(`Empresa: ${company}`);
+    if (cif) noteLines.push(`CIF: ${cif}`);
+    if (isAutonomo) noteLines.push("Autonomo: Autonomo");
+    noteLines.push("Cliente: B2B");
+    const note = noteLines.join("\n");
+
+    const metafields = [];
+    if (isAutonomo) {
+      metafields.push({
+        namespace: "custom",
+        key: "responsabilidad_autonomo",
+        value: JSON.stringify({
+          aceptado: true,
+          ip,
+          fecha: serverAcceptedAt,
+          cliente_acepto_en:
+            typeof acceptedAt === "string" ? acceptedAt : null,
+          user_agent: userAgent,
+          origen: "backend_register",
+        }),
+        type: "json",
+      });
+    }
+
+    const customer = await createB2BCustomer({
+      email,
+      password,
+      firstName,
+      lastName,
+      tags,
+      note,
+      metafields,
+      acceptsMarketing,
+    });
+
+    console.log(
+      `[Register B2B] Cliente creado id=${customer.id} email=${customer.email} tags=${tags.join(",")} autonomo=${!!isAutonomo}`,
+    );
+
+    return res.json({
+      success: true,
+      customer: { id: customer.id, email: customer.email },
+    });
+  } catch (error) {
+    const shopifyErrors = error?.response?.data?.errors;
+    console.error(
+      "[Register B2B] Error:",
+      shopifyErrors || error?.message || error,
+    );
+
+    let message = "Error creando el cliente.";
+    if (shopifyErrors) {
+      if (typeof shopifyErrors === "string") {
+        message = shopifyErrors;
+      } else if (shopifyErrors.email) {
+        message = `Email: ${shopifyErrors.email.join(", ")}`;
+      } else if (shopifyErrors.password) {
+        message = `Password: ${shopifyErrors.password.join(", ")}`;
+      } else {
+        message = JSON.stringify(shopifyErrors);
+      }
+    }
+
+    return res.status(400).json({ success: false, error: message });
+  }
+});
+
+// --- TRACKING ACEPTACIÓN AUTÓNOMO (legacy, queda como fallback) ---
 // El frontend llama a este endpoint justo antes de enviar el formulario de
 // registro a Shopify cuando el checkbox "Autonomo" está marcado. Guardamos
 // la IP del request y la fecha/hora del servidor, indexadas por email.
@@ -450,6 +572,17 @@ app.post("/webhooks/shopify/customers-create", async (req, res) => {
     if (!/autonomo/i.test(note)) {
       console.log(
         `[Webhook] Cliente ${customerId} no es autónomo. No se escribe metafield.`,
+      );
+      return;
+    }
+
+    // Si el cliente se creó vía /api/register/b2b el metafield ya existe.
+    // No lo sobreescribimos para no perder la IP/fecha buenas.
+    const existingMetafieldId =
+      await getResponsabilidadAutonomoMetafieldId(customerId);
+    if (existingMetafieldId) {
+      console.log(
+        `[Webhook] Cliente ${customerId} ya tiene metafield (id=${existingMetafieldId}). Omitido.`,
       );
       return;
     }
