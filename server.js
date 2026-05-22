@@ -229,12 +229,25 @@ const VIES_URL =
 app.post("/api/vat/validate", async (req, res) => {
   console.log("Body recibido:", req.body);
   try {
-    const { vat } = req.body;
+    const { vat, isAutonomo } = req.body;
 
     if (!vat || typeof vat !== "string") {
       return res
         .status(400)
         .json({ success: false, error: "VAT requerido en el body." });
+    }
+
+    // Si el registro es como autónomo, no se valida el CIF contra VIES.
+    if (isAutonomo === true || isAutonomo === "true") {
+      console.log(
+        "[VIES] Registro como autónomo: se omite la validación VIES.",
+      );
+      return res.json({
+        success: true,
+        valid: true,
+        skipped: true,
+        reason: "Registro como autónomo: no se valida en VIES.",
+      });
     }
 
     const raw = vat.trim().toUpperCase();
